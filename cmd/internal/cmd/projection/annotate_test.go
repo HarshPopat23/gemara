@@ -184,9 +184,15 @@ func TestFieldDeprecations(t *testing.T) {
 	oldName?: string @deprecated("use current instead")
 }
 `)
-	got, err := fieldDeprecations(v)
+	deprecations, err := fieldDeprecations(v)
 	if err != nil {
 		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, d := range deprecations {
+		if len(d.path.steps) == 1 && d.path.steps[0].kind == pathProp {
+			got[d.path.schema+"."+d.path.steps[0].name] = d.reason
+		}
 	}
 	if _, ok := got["Widget.current"]; ok {
 		t.Error("current is not deprecated, but was recorded")
@@ -214,9 +220,15 @@ func TestFieldDefaultsFromCUE(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaults, err := fieldDefaults(v)
+	rawDefaults, err := fieldDefaults(v)
 	if err != nil {
 		t.Fatal(err)
+	}
+	defaults := map[string]any{}
+	for _, d := range rawDefaults {
+		if len(d.path.steps) == 1 && d.path.steps[0].kind == pathProp {
+			defaults[d.path.schema+"."+d.path.steps[0].name] = d.value
+		}
 	}
 	for key, want := range map[string]any{
 		"Control.state":           "Active",

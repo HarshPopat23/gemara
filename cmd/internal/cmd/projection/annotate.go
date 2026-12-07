@@ -12,7 +12,65 @@ import (
 	"cuelang.org/go/cue/ast"
 	"cuelang.org/go/cue/build"
 	"cuelang.org/go/cue/cuecontext"
+	"cuelang.org/go/cue/token"
 )
+
+type fieldPathKind uint8
+
+const (
+	pathProp fieldPathKind = iota
+	pathItems
+	pathAdditionalProps
+)
+
+type fieldPathStep struct {
+	kind fieldPathKind
+	name string
+}
+
+type fieldPath struct {
+	schema string
+	steps  []fieldPathStep
+}
+
+func (p fieldPath) with(step fieldPathStep) fieldPath {
+	next := make([]fieldPathStep, len(p.steps)+1)
+	copy(next, p.steps)
+	next[len(p.steps)] = step
+	return fieldPath{schema: p.schema, steps: next}
+}
+
+func (p fieldPath) isDirectField(schema, name string) bool {
+	return p.schema == schema && len(p.steps) == 1 && p.steps[0].kind == pathProp && p.steps[0].name == name
+}
+
+func (p fieldPath) String() string {
+	var b strings.Builder
+	b.WriteByte('#')
+	b.WriteString(p.schema)
+	for _, s := range p.steps {
+		switch s.kind {
+		case pathProp:
+			b.WriteByte('.')
+			b.WriteString(s.name)
+		case pathItems:
+			b.WriteString("[]")
+		case pathAdditionalProps:
+			b.WriteString("[*]")
+		}
+	}
+	return b.String()
+}
+
+type fieldDefault struct {
+	path  fieldPath
+	value any
+}
+
+type fieldDeprecation struct {
+	path   fieldPath
+	reason string
+}
 
 // fieldDocs collects the doc comment of every field of every definition,
 // keyed "Schema.property". The encoder cannot attach these to a $ref, so
@@ -62,15 +120,12 @@ func fieldDocs(v cue.Value) (map[string]string, error) {
 	return out, nil
 }
 
-// fieldDeprecations collects the @deprecated attribute of every field of
-// every definition, keyed "Schema.property". Presence of a key means the
-// field is deprecated; its value is the attribute's optional reason argument
-// (empty for a bare @deprecated()). The upstream encoder does not read this
-// attribute (it only recognizes @protobuf(...,deprecated), which this schema
-// has no reason to use), so restoreRefDescriptions applies it in the
-// post-pass, the same way it restores descriptions the encoder drops.
-func fieldDeprecations(v cue.Value) (map[string]string, error) {
-	out := map[string]string{}
+// fieldDeprecations collects the @deprecated attribute of fields in every
+// definition, including nested inline objects, lists, and dictionaries.
+// Presence of an entry means the field is deprecated; its reason is the
+// attribute's optional argument (empty for a bare @deprecated()).
+func fieldDeprecations(v cue.Value) ([]fieldDeprecation, error) {
+	var out []fieldDeprecation
 	defs, err := v.Fields(cue.Definitions(true))
 	if err != nil {
 		return nil, fmt.Errorf("enumerating definitions for deprecations: %w", err)
@@ -85,25 +140,24 @@ func fieldDeprecations(v cue.Value) (map[string]string, error) {
 		if defs.Value().IncompleteKind() != cue.StructKind {
 			continue
 		}
-		fields, err := defs.Value().Fields(cue.Optional(true))
-		if err != nil {
-			failed = append(failed, fmt.Sprintf("#%s: %v", schema, err))
-			continue
-		}
-		for fields.Next() {
-			attr := fields.Value().Attribute("deprecated")
+		err := walkCUEValue(v, defs.Value(), fieldPath{schema: schema}, map[token.Pos]bool{}, 0, func(fv cue.Value, p fieldPath) error {
+			attr := fv.Attribute("deprecated")
 			if attr.Err() != nil {
-				continue
+				return nil
 			}
 			reason := ""
 			if attr.NumArgs() > 0 {
+				var err error
 				reason, err = attr.String(0)
 				if err != nil {
-					return nil, fmt.Errorf("#%s.%s: malformed @deprecated attribute: %w",
-						schema, fields.Selector().Unquoted(), err)
+					return fmt.Errorf("%s: malformed @deprecated attribute: %w", p, err)
 				}
 			}
-			out[schema+"."+fields.Selector().Unquoted()] = reason
+			out = append(out, fieldDeprecation{path: p, reason: reason})
+			return nil
+		})
+		if err != nil {
+			failed = append(failed, err.Error())
 		}
 	}
 	if len(failed) > 0 {
@@ -232,11 +286,12 @@ func buildManifest(files map[string]string) map[string][]string {
 	return out
 }
 
-// fieldDefaults reads explicit @gemara(default=...) directives, keyed
-// "Schema.property". The CUE default remains the source of validation behavior;
-// this directive declares the corresponding wire-level OpenAPI default.
-func fieldDefaults(v cue.Value) (map[string]any, error) {
-	out := map[string]any{}
+// fieldDefaults reads explicit @gemara(default=...) directives recursively
+// across definitions, inline nested objects, lists, and dictionaries. The CUE
+// default remains the source of validation behavior; this directive declares
+// the corresponding wire-level OpenAPI default.
+func fieldDefaults(v cue.Value) ([]fieldDefault, error) {
+	var out []fieldDefault
 	defs, err := v.Fields(cue.Definitions(true))
 	if err != nil {
 		return nil, fmt.Errorf("enumerating definitions for defaults: %w", err)
@@ -247,34 +302,111 @@ func fieldDefaults(v cue.Value) (map[string]any, error) {
 			continue
 		}
 		schema := strings.TrimPrefix(sel.String(), "#")
-		fields, err := defs.Value().Fields(cue.Optional(true))
-		if err != nil {
-			return nil, fmt.Errorf("enumerating the fields of #%s for defaults: %w", schema, err)
-		}
-		for fields.Next() {
-			attr := fields.Value().Attribute("gemara")
+		err := walkCUEValue(v, defs.Value(), fieldPath{schema: schema}, map[token.Pos]bool{}, 0, func(fv cue.Value, p fieldPath) error {
+			attr := fv.Attribute("gemara")
 			if attr.Err() != nil {
-				continue
+				return nil
 			}
 			directive, err := parseGemaraDirective(attr)
 			if err != nil {
-				return nil, fmt.Errorf("#%s.%s: malformed @gemara attribute: %w", schema, fields.Selector().Unquoted(), err)
+				return fmt.Errorf("%s: malformed @gemara attribute: %w", p, err)
 			}
 			if directive.defaultValue == nil {
-				continue
+				return nil
 			}
-			semantic, hasDefault := fields.Value().Default()
+			semantic, hasDefault := fv.Default()
 			if !hasDefault {
-				return nil, fmt.Errorf("#%s.%s: @gemara(default=...) requires a matching CUE default", schema, fields.Selector().Unquoted())
+				return fmt.Errorf("%s: @gemara(default=...) requires a matching CUE default", p)
 			}
 			expected, scalar, err := scalarDefault(semantic)
 			if err != nil || !scalar || fmt.Sprint(expected) != *directive.defaultValue {
-				return nil, fmt.Errorf("#%s.%s: @gemara(default=%s) does not match its CUE default", schema, fields.Selector().Unquoted(), *directive.defaultValue)
+				return fmt.Errorf("%s: @gemara(default=%s) does not match its CUE default", p, *directive.defaultValue)
 			}
-			out[schema+"."+fields.Selector().Unquoted()] = expected
+			out = append(out, fieldDefault{path: p, value: expected})
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	return out, nil
+}
+
+const maxCUEWalkDepth = 64
+
+// isTopLevelDefRef reports whether fv is an unrefined reference to a top-level
+// definition, which is already visited at its own root.
+func isTopLevelDefRef(root, fv cue.Value) bool {
+	refRoot, refPath := fv.ReferencePath()
+	sels := refPath.Selectors()
+	return len(sels) == 1 && sels[0].IsDefinition() && refRoot.Equals(root)
+}
+
+// walkCUEValue traverses struct fields, list elements, and dictionary value
+// templates under val, calling fn on each visited field/element value.
+// activePos guards against cycles along the current ancestor path without
+// skipping independent sibling use sites.
+func walkCUEValue(root, val cue.Value, path fieldPath, activePos map[token.Pos]bool, depth int, fn func(cue.Value, fieldPath) error) error {
+	if depth > maxCUEWalkDepth {
+		return nil
+	}
+	if len(path.steps) > 0 {
+		if err := fn(val, path); err != nil {
+			return err
+		}
+		if isTopLevelDefRef(root, val) {
+			return nil
+		}
+	}
+	pos := val.Pos()
+	if pos.IsValid() && len(path.steps) > 0 {
+		if activePos[pos] {
+			return nil
+		}
+		activePos[pos] = true
+		defer delete(activePos, pos)
+	}
+
+	switch val.IncompleteKind() {
+	case cue.StructKind:
+		fields, err := val.Fields(cue.Optional(true))
+		if err != nil {
+			return fmt.Errorf("enumerating the fields of %s: %w", path, err)
+		}
+		for fields.Next() {
+			childPath := path.with(fieldPathStep{kind: pathProp, name: fields.Selector().Unquoted()})
+			if err := walkCUEValue(root, fields.Value(), childPath, activePos, depth+1, fn); err != nil {
+				return err
+			}
+		}
+		elem := val.LookupPath(cue.MakePath(cue.AnyString))
+		if elem.Exists() && elem.Err() == nil && elem.IncompleteKind() != cue.TopKind {
+			childPath := path.with(fieldPathStep{kind: pathAdditionalProps})
+			if err := walkCUEValue(root, elem, childPath, activePos, depth+1, fn); err != nil {
+				return err
+			}
+		}
+	case cue.ListKind:
+		elem := val.LookupPath(cue.MakePath(cue.AnyIndex))
+		if elem.Exists() && elem.Err() == nil {
+			childPath := path.with(fieldPathStep{kind: pathItems})
+			if err := walkCUEValue(root, elem, childPath, activePos, depth+1, fn); err != nil {
+				return err
+			}
+			return nil
+		}
+		it, err := val.List()
+		if err == nil && it.Next() {
+			first := it.Value()
+			if !it.Next() {
+				childPath := path.with(fieldPathStep{kind: pathItems})
+				if err := walkCUEValue(root, first, childPath, activePos, depth+1, fn); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func definitionFormats(v cue.Value) (map[string]string, error) {

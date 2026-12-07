@@ -314,10 +314,19 @@ func helperRuleBranches(rules []helperRule) openapi3.SchemaRefs {
 	return out
 }
 
+func hasDirectDefault(defaults []fieldDefault, schema, field string) bool {
+	for _, d := range defaults {
+		if d.path.isDirectField(schema, field) {
+			return true
+		}
+	}
+	return false
+}
+
 // unprojectableReason returns why projecting r onto base as "subject absent,
 // or one of values; otherwise field required" would not say what the CUE
 // says, or "" when it would.
-func unprojectableReason(schemas openapi3.Schemas, v cue.Value, defaults map[string]any, base string, r helperRule) string {
+func unprojectableReason(schemas openapi3.Schemas, v cue.Value, defaults []fieldDefault, base string, r helperRule) string {
 	props, required, err := typedResolved(base, schemas, map[string]bool{})
 	if err != nil {
 		return err.Error()
@@ -327,7 +336,7 @@ func unprojectableReason(schemas openapi3.Schemas, v cue.Value, defaults map[str
 	}
 	// A default fills the field in CUE but is only advertised in OpenAPI, so
 	// conditions on it, and requirements of it, would read differently.
-	if _, ok := defaults[base+"."+r.subject]; ok {
+	if hasDirectDefault(defaults, base, r.subject) {
 		return fmt.Sprintf("%s has a default in #%s", r.subject, base)
 	}
 	// With an absent subject the CUE comparison never succeeds, while an enum
@@ -340,7 +349,7 @@ func unprojectableReason(schemas openapi3.Schemas, v cue.Value, defaults map[str
 	if field == nil {
 		return fmt.Sprintf("#%s does not declare %s", base, r.field)
 	}
-	if _, ok := defaults[base+"."+r.field]; ok {
+	if hasDirectDefault(defaults, base, r.field) {
 		return fmt.Sprintf("%s has a default in #%s", r.field, base)
 	}
 	if !declaresType(field, r.def, r.list) {

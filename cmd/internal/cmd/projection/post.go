@@ -3,9 +3,11 @@
 package projection
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -429,7 +431,7 @@ func deduplicateRefs(refs *openapi3.SchemaRefs) {
 
 // CUE CONVERTER WORKAROUND: restoreRefDescriptionsTyped wraps references in
 // allOf so field documentation and deprecation metadata survive the encoder.
-func restoreRefDescriptionsTyped(doc *openapi3.T, docs, deprecations map[string]string) error {
+func restoreRefDescriptionsTyped(doc *openapi3.T, docs map[string]string, deprecations []fieldDeprecation) error {
 	for name, ref := range doc.Components.Schemas {
 		if ref.Value == nil {
 			continue
@@ -438,32 +440,122 @@ func restoreRefDescriptionsTyped(doc *openapi3.T, docs, deprecations map[string]
 			if field == nil {
 				continue
 			}
-			reason, deprecated := deprecations[name+"."+property]
+			text := docs[name+"."+property]
 			if field.Ref == "" {
-				if field.Value != nil {
-					if field.Value.Description == "" {
-						field.Value.Description = docs[name+"."+property]
-					}
-					if deprecated {
-						field.Value.Deprecated = true
-						if reason != "" {
-							field.Value.Description = appendDeprecationReason(field.Value.Description, reason)
-						}
-					}
+				if field.Value != nil && field.Value.Description == "" {
+					field.Value.Description = text
 				}
 				continue
 			}
-			text := docs[name+"."+property]
-			if deprecated && reason != "" {
-				text = appendDeprecationReason(text, reason)
-			}
-			if text == "" && !deprecated {
+			if text == "" {
 				continue
 			}
-			ref.Value.Properties[property] = &openapi3.SchemaRef{Value: &openapi3.Schema{Description: text, Deprecated: deprecated, AllOf: openapi3.SchemaRefs{field}}}
+			ref.Value.Properties[property] = &openapi3.SchemaRef{Value: &openapi3.Schema{Description: text, AllOf: openapi3.SchemaRefs{field}}}
+		}
+	}
+	sorted := slices.Clone(deprecations)
+	sort.Slice(sorted, func(i, j int) bool {
+		if len(sorted[i].path.steps) != len(sorted[j].path.steps) {
+			return len(sorted[i].path.steps) < len(sorted[j].path.steps)
+		}
+		return sorted[i].path.String() < sorted[j].path.String()
+	})
+	for _, dep := range sorted {
+		if strings.HasPrefix(dep.path.schema, "_") {
+			continue
+		}
+		if err := applyDeprecationAtPath(doc.Components.Schemas, dep); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+func applyDeprecationAtPath(schemas openapi3.Schemas, dep fieldDeprecation) error {
+	if len(dep.path.steps) == 0 {
+		return nil
+	}
+	root := schemas[dep.path.schema]
+	if root == nil || root.Value == nil {
+		return nil
+	}
+	cur := root
+	for i, step := range dep.path.steps[:len(dep.path.steps)-1] {
+		if cur.Ref != "" {
+			if err := isolateSchemaRef(schemas, cur); err != nil {
+				return err
+			}
+		}
+		next, err := stepIntoSchema(schemas, cur.Value, step, dep.path.steps[i+1:], nil, false)
+		if err != nil {
+			return err
+		}
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	if cur.Ref != "" {
+		if err := isolateSchemaRef(schemas, cur); err != nil {
+			return err
+		}
+	}
+	last := dep.path.steps[len(dep.path.steps)-1]
+	switch last.kind {
+	case pathProp:
+		holder, propRef, err := findPropertyForMutation(schemas, cur.Value, last.name, nil, false)
+		if err != nil || propRef == nil {
+			return err
+		}
+		markRefDeprecated(holder, last.name, propRef, dep.reason)
+	case pathItems:
+		if cur.Value.Items != nil {
+			if cur.Value.Items.Ref != "" {
+				if err := isolateSchemaRef(schemas, cur.Value.Items); err != nil {
+					return err
+				}
+			}
+			markSchemaDeprecated(cur.Value.Items.Value, dep.reason)
+		}
+	case pathAdditionalProps:
+		if cur.Value.AdditionalProperties.Schema != nil {
+			if cur.Value.AdditionalProperties.Schema.Ref != "" {
+				if err := isolateSchemaRef(schemas, cur.Value.AdditionalProperties.Schema); err != nil {
+					return err
+				}
+			}
+			markSchemaDeprecated(cur.Value.AdditionalProperties.Schema.Value, dep.reason)
+		}
+	}
+	return nil
+}
+
+func markRefDeprecated(holder *openapi3.Schema, prop string, field *openapi3.SchemaRef, reason string) {
+	if field.Ref == "" {
+		markSchemaDeprecated(field.Value, reason)
+		return
+	}
+	text := ""
+	if reason != "" {
+		text = appendDeprecationReason("", reason)
+	}
+	holder.Properties[prop] = &openapi3.SchemaRef{
+		Value: &openapi3.Schema{
+			Description: text,
+			Deprecated:  true,
+			AllOf:       openapi3.SchemaRefs{field},
+		},
+	}
+}
+
+func markSchemaDeprecated(s *openapi3.Schema, reason string) {
+	if s == nil {
+		return
+	}
+	s.Deprecated = true
+	if reason != "" && !strings.Contains(s.Description, "Deprecated: "+reason) {
+		s.Description = appendDeprecationReason(s.Description, reason)
+	}
 }
 
 func applyFormatsTyped(doc *openapi3.T, formats map[string]string) error {
@@ -476,26 +568,384 @@ func applyFormatsTyped(doc *openapi3.T, formats map[string]string) error {
 	}
 	return nil
 }
-func applyDefaultsTyped(doc *openapi3.T, defaults map[string]any) error {
-	for key, value := range defaults {
-		name, property, _ := strings.Cut(key, ".")
-		if strings.HasPrefix(name, "_") {
+
+func applyDefaultsTyped(doc *openapi3.T, defaults []fieldDefault) error {
+	sorted := slices.Clone(defaults)
+	sort.Slice(sorted, func(i, j int) bool {
+		if len(sorted[i].path.steps) != len(sorted[j].path.steps) {
+			return len(sorted[i].path.steps) < len(sorted[j].path.steps)
+		}
+		return sorted[i].path.String() < sorted[j].path.String()
+	})
+	for _, d := range sorted {
+		if strings.HasPrefix(d.path.schema, "_") {
 			continue
 		}
-		holder := declaringSchema(doc.Components.Schemas, name, property)
-		if holder == nil || holder.Properties[property].Value == nil {
-			return fmt.Errorf("a default was recovered for %s, but that property is not in the generated schema", key)
+		if len(d.path.steps) == 0 {
+			continue
 		}
-		holder.Properties[property].Value.Default = value
-		required := holder.Required[:0:0]
-		for _, item := range holder.Required {
-			if item != property {
-				required = append(required, item)
+		if len(d.path.steps) == 1 && d.path.steps[0].kind == pathProp {
+			prop := d.path.steps[0].name
+			holder := declaringSchema(doc.Components.Schemas, d.path.schema, prop)
+			if holder == nil || holder.Properties[prop] == nil {
+				return fmt.Errorf("a default was recovered for %s, but that property is not in the generated schema", d.path)
 			}
+			setRefDefault(holder, prop, holder.Properties[prop], d.value)
+			removeRequired(holder, prop)
+			removeInlineRequired(doc.Components.Schemas[d.path.schema].Value, prop)
+			continue
 		}
-		holder.Required = required
+		if err := applyNestedDefault(doc.Components.Schemas, d); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func applyNestedDefault(schemas openapi3.Schemas, d fieldDefault) error {
+	cur := schemas[d.path.schema]
+	if cur == nil || cur.Value == nil {
+		return fmt.Errorf("a default was recovered for %s, but schema %s is missing", d.path, d.path.schema)
+	}
+	for i, step := range d.path.steps[:len(d.path.steps)-1] {
+		if cur.Ref != "" {
+			refName := strings.TrimPrefix(cur.Ref, refPrefix)
+			if schemaHasDefaultAt(schemas, refName, d.path.steps[i:], d.value) {
+				return nil
+			}
+			if err := isolateSchemaRef(schemas, cur); err != nil {
+				return err
+			}
+		}
+		next, err := stepIntoSchema(schemas, cur.Value, step, d.path.steps[i+1:], d.value, true)
+		if err != nil {
+			return fmt.Errorf("a default was recovered for %s, but %w", d.path, err)
+		}
+		if next == nil {
+			return nil
+		}
+		cur = next
+	}
+	if cur.Ref != "" {
+		refName := strings.TrimPrefix(cur.Ref, refPrefix)
+		if schemaHasDefaultAt(schemas, refName, d.path.steps[len(d.path.steps)-1:], d.value) {
+			return nil
+		}
+		if err := isolateSchemaRef(schemas, cur); err != nil {
+			return err
+		}
+	}
+	last := d.path.steps[len(d.path.steps)-1]
+	switch last.kind {
+	case pathProp:
+		holder, propRef, err := findPropertyForMutation(schemas, cur.Value, last.name, d.value, true)
+		if err != nil {
+			return fmt.Errorf("a default was recovered for %s, but %w", d.path, err)
+		}
+		if propRef == nil {
+			return nil
+		}
+		setRefDefault(holder, last.name, propRef, d.value)
+		if err := clearRequiredEverywhere(schemas, cur.Value, last.name, d.value); err != nil {
+			return fmt.Errorf("a default was recovered for %s, but %w", d.path, err)
+		}
+	case pathItems:
+		if cur.Value.Items == nil {
+			return fmt.Errorf("a default was recovered for %s, but items schema is missing", d.path)
+		}
+		setChildDefault(&cur.Value.Items, d.value)
+	case pathAdditionalProps:
+		if cur.Value.AdditionalProperties.Schema == nil {
+			return fmt.Errorf("a default was recovered for %s, but additionalProperties schema is missing", d.path)
+		}
+		setChildDefault(&cur.Value.AdditionalProperties.Schema, d.value)
+	}
+	return nil
+}
+
+func setRefDefault(holder *openapi3.Schema, prop string, field *openapi3.SchemaRef, val any) {
+	if field.Ref != "" {
+		holder.Properties[prop] = &openapi3.SchemaRef{
+			Value: &openapi3.Schema{
+				Default: val,
+				AllOf:   openapi3.SchemaRefs{field},
+			},
+		}
+		return
+	}
+	if field.Value != nil {
+		field.Value.Default = val
+	}
+}
+
+func setChildDefault(target **openapi3.SchemaRef, val any) {
+	if (*target).Ref != "" {
+		*target = &openapi3.SchemaRef{
+			Value: &openapi3.Schema{
+				Default: val,
+				AllOf:   openapi3.SchemaRefs{*target},
+			},
+		}
+		return
+	}
+	if (*target).Value != nil {
+		(*target).Value.Default = val
+	}
+}
+
+func removeRequired(s *openapi3.Schema, prop string) {
+	if s == nil || len(s.Required) == 0 {
+		return
+	}
+	required := s.Required[:0:0]
+	for _, item := range s.Required {
+		if item != prop {
+			required = append(required, item)
+		}
+	}
+	s.Required = required
+}
+
+func removeInlineRequired(s *openapi3.Schema, prop string) {
+	if s == nil {
+		return
+	}
+	removeRequired(s, prop)
+	for _, item := range s.AllOf {
+		if item != nil && item.Ref == "" && item.Value != nil {
+			removeInlineRequired(item.Value, prop)
+		}
+	}
+}
+
+func clearRequiredEverywhere(schemas openapi3.Schemas, s *openapi3.Schema, prop string, val any) error {
+	if s == nil {
+		return nil
+	}
+	removeRequired(s, prop)
+	for _, item := range s.AllOf {
+		if item == nil {
+			continue
+		}
+		if item.Ref != "" {
+			refName := strings.TrimPrefix(item.Ref, refPrefix)
+			if !schemaRequiresProp(schemas, refName, prop, map[string]bool{}) {
+				continue
+			}
+			if err := isolateSchemaRef(schemas, item); err != nil {
+				return err
+			}
+		}
+		if err := clearRequiredEverywhere(schemas, item.Value, prop, val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func schemaRequiresProp(schemas openapi3.Schemas, name, prop string, seen map[string]bool) bool {
+	if seen[name] {
+		return false
+	}
+	seen[name] = true
+	ref := schemas[name]
+	if ref == nil || ref.Value == nil {
+		return false
+	}
+	var check func(*openapi3.Schema) bool
+	check = func(s *openapi3.Schema) bool {
+		if s == nil {
+			return false
+		}
+		if slices.Contains(s.Required, prop) {
+			return true
+		}
+		for _, item := range s.AllOf {
+			if item == nil {
+				continue
+			}
+			if item.Ref != "" {
+				if schemaRequiresProp(schemas, strings.TrimPrefix(item.Ref, refPrefix), prop, seen) {
+					return true
+				}
+				continue
+			}
+			if check(item.Value) {
+				return true
+			}
+		}
+		return false
+	}
+	return check(ref.Value)
+}
+
+func stepIntoSchema(schemas openapi3.Schemas, s *openapi3.Schema, step fieldPathStep, rest []fieldPathStep, wantVal any, checkDefault bool) (*openapi3.SchemaRef, error) {
+	if s == nil {
+		return nil, fmt.Errorf("schema is nil")
+	}
+	switch step.kind {
+	case pathProp:
+		_, propRef, err := findPropertyForMutation(schemas, s, step.name, wantVal, checkDefault)
+		return propRef, err
+	case pathItems:
+		if s.Items == nil {
+			return nil, fmt.Errorf("items schema is missing")
+		}
+		return s.Items, nil
+	case pathAdditionalProps:
+		if s.AdditionalProperties.Schema == nil {
+			return nil, fmt.Errorf("additionalProperties schema is missing")
+		}
+		return s.AdditionalProperties.Schema, nil
+	}
+	return nil, fmt.Errorf("unknown path step")
+}
+
+func findPropertyForMutation(schemas openapi3.Schemas, s *openapi3.Schema, prop string, wantVal any, checkDefault bool) (*openapi3.Schema, *openapi3.SchemaRef, error) {
+	if s == nil {
+		return nil, nil, fmt.Errorf("schema is nil")
+	}
+	if p := s.Properties[prop]; p != nil {
+		return s, p, nil
+	}
+	for _, item := range s.AllOf {
+		if item == nil {
+			continue
+		}
+		if item.Ref != "" {
+			refName := strings.TrimPrefix(item.Ref, refPrefix)
+			if declaringSchema(schemas, refName, prop) == nil {
+				continue
+			}
+			if checkDefault && schemaHasDefaultAt(schemas, refName, []fieldPathStep{{kind: pathProp, name: prop}}, wantVal) {
+				return nil, nil, nil
+			}
+			if err := isolateSchemaRef(schemas, item); err != nil {
+				return nil, nil, err
+			}
+		}
+		if holder, p, err := findPropertyForMutation(schemas, item.Value, prop, wantVal, checkDefault); err == nil && p != nil {
+			return holder, p, nil
+		}
+	}
+	if len(s.AnyOf) > 0 || len(s.OneOf) > 0 {
+		return nil, nil, fmt.Errorf("property %q lies inside an anyOf/oneOf disjunction that cannot be resolved unambiguously", prop)
+	}
+	return nil, nil, fmt.Errorf("property %q is not in the generated schema", prop)
+}
+
+func schemaHasDefaultAt(schemas openapi3.Schemas, name string, steps []fieldPathStep, wantVal any) bool {
+	seen := map[string]bool{}
+	var check func(*openapi3.Schema, []fieldPathStep) bool
+	check = func(s *openapi3.Schema, rem []fieldPathStep) bool {
+		if s == nil || len(rem) == 0 {
+			return false
+		}
+		step := rem[0]
+		switch step.kind {
+		case pathProp:
+			if len(rem) == 1 {
+				if p := s.Properties[step.name]; p != nil {
+					if slices.Contains(s.Required, step.name) {
+						return false
+					}
+					if p.Value != nil && reflect.DeepEqual(p.Value.Default, wantVal) {
+						return true
+					}
+				}
+			} else if p := s.Properties[step.name]; p != nil {
+				if p.Ref != "" {
+					rn := strings.TrimPrefix(p.Ref, refPrefix)
+					if !seen[rn] {
+						seen[rn] = true
+						if schemas[rn] != nil && check(schemas[rn].Value, rem[1:]) {
+							return true
+						}
+					}
+				} else if check(p.Value, rem[1:]) {
+					return true
+				}
+			}
+		case pathItems:
+			if s.Items != nil {
+				if s.Items.Ref != "" {
+					rn := strings.TrimPrefix(s.Items.Ref, refPrefix)
+					if !seen[rn] && schemas[rn] != nil && check(schemas[rn].Value, rem[1:]) {
+						seen[rn] = true
+						return true
+					}
+				} else if check(s.Items.Value, rem[1:]) {
+					return true
+				}
+			}
+		case pathAdditionalProps:
+			if s.AdditionalProperties.Schema != nil {
+				ap := s.AdditionalProperties.Schema
+				if ap.Ref != "" {
+					rn := strings.TrimPrefix(ap.Ref, refPrefix)
+					if !seen[rn] && schemas[rn] != nil && check(schemas[rn].Value, rem[1:]) {
+						seen[rn] = true
+						return true
+					}
+				} else if check(ap.Value, rem[1:]) {
+					return true
+				}
+			}
+		}
+		for _, item := range s.AllOf {
+			if item == nil {
+				continue
+			}
+			if item.Ref != "" {
+				rn := strings.TrimPrefix(item.Ref, refPrefix)
+				if !seen[rn] && schemas[rn] != nil {
+					seen[rn] = true
+					if check(schemas[rn].Value, rem) {
+						return true
+					}
+				}
+			} else if check(item.Value, rem) {
+				return true
+			}
+		}
+		return false
+	}
+	ref := schemas[name]
+	if ref == nil {
+		return false
+	}
+	seen[name] = true
+	return check(ref.Value, steps)
+}
+
+func isolateSchemaRef(schemas openapi3.Schemas, ref *openapi3.SchemaRef) error {
+	if ref == nil || ref.Ref == "" {
+		return nil
+	}
+	name := strings.TrimPrefix(ref.Ref, refPrefix)
+	target := schemas[name]
+	if target == nil || target.Value == nil {
+		return fmt.Errorf("unknown schema %s", name)
+	}
+	cloned, err := cloneSchema(target.Value)
+	if err != nil {
+		return err
+	}
+	ref.Ref = ""
+	ref.Value = cloned
+	return nil
+}
+
+func cloneSchema(s *openapi3.Schema) (*openapi3.Schema, error) {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return nil, fmt.Errorf("cloning schema: %w", err)
+	}
+	var out openapi3.Schema
+	if err := json.Unmarshal(b, &out); err != nil {
+		return nil, fmt.Errorf("cloning schema: %w", err)
+	}
+	return &out, nil
 }
 
 // declaringSchema returns the schema that holds property on behalf of the

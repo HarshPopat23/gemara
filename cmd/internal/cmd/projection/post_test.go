@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"cuelang.org/go/cue"
+	"cuelang.org/go/cue/cuecontext"
 	"github.com/getkin/kin-openapi/openapi3"
 )
 
@@ -289,11 +291,11 @@ func TestRestoreRefDescriptionsAppliesDeprecations(t *testing.T) {
 		"Widget.refWithReason":    "Doc comment for refWithReason",
 	}
 
-	deprecations := map[string]string{
-		"Widget.inlineBare":       "",
-		"Widget.inlineWithReason": "use newField instead",
-		"Widget.refBare":          "",
-		"Widget.refWithReason":    "use otherRef instead",
+	deprecations := []fieldDeprecation{
+		{path: fieldPath{schema: "Widget", steps: []fieldPathStep{{kind: pathProp, name: "inlineBare"}}}, reason: ""},
+		{path: fieldPath{schema: "Widget", steps: []fieldPathStep{{kind: pathProp, name: "inlineWithReason"}}}, reason: "use newField instead"},
+		{path: fieldPath{schema: "Widget", steps: []fieldPathStep{{kind: pathProp, name: "refBare"}}}, reason: ""},
+		{path: fieldPath{schema: "Widget", steps: []fieldPathStep{{kind: pathProp, name: "refWithReason"}}}, reason: "use otherRef instead"},
 	}
 
 	if err := restoreRefDescriptionsTyped(doc, docs, deprecations); err != nil {
@@ -353,5 +355,460 @@ func TestRestoreRefDescriptionsAppliesDeprecations(t *testing.T) {
 	}
 	if notDep.Value.Description != "Active field" {
 		t.Errorf("notDeprecated.Description = %q, want %q", notDep.Value.Description, "Active field")
+	}
+}
+
+func TestNestedInlineDefault(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#A: {
+	nested: {
+		enabled: *false | bool @gemara(default=false)
+	}
+}
+`
+	ctx := cuecontext.New()
+	v := ctx.CompileString(src)
+	if err := v.Err(); err != nil {
+		t.Fatalf("compile CUE: %v", err)
+	}
+	defA := v.LookupPath(cue.ParsePath("#A"))
+	emptyNested := map[string]any{"nested": map[string]any{}}
+	unified := defA.Unify(ctx.Encode(emptyNested))
+	if err := unified.Validate(cue.Concrete(true)); err != nil {
+		t.Fatalf("raw CUE rejected %v: %v", emptyNested, err)
+	}
+	gotCUEDefault, err := unified.LookupPath(cue.ParsePath("nested.enabled")).Bool()
+	if err != nil || gotCUEDefault != false {
+		t.Fatalf("CUE default for nested.enabled = %v (err=%v), want false", gotCUEDefault, err)
+	}
+
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaA := loaded.Components.Schemas["A"].Value
+	nested := schemaA.Properties["nested"].Value
+	enabled := nested.Properties["enabled"].Value
+	if enabled.Default != false {
+		t.Errorf("A.nested.enabled.Default = %#v, want false", enabled.Default)
+	}
+	if slicesContainString(nested.Required, "enabled") {
+		t.Errorf("A.nested.required still contains %q: %v", "enabled", nested.Required)
+	}
+	for _, tc := range []struct {
+		name  string
+		value map[string]any
+		valid bool
+	}{
+		{"omitted defaulted field", map[string]any{"nested": map[string]any{}}, true},
+		{"explicit false", map[string]any{"nested": map[string]any{"enabled": false}}, true},
+		{"explicit true", map[string]any{"nested": map[string]any{"enabled": true}}, true},
+		{"invalid string", map[string]any{"nested": map[string]any{"enabled": "yes"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := schemaA.VisitJSON(tc.value)
+			if (err == nil) != tc.valid {
+				t.Errorf("VisitJSON(%v) err = %v, want valid=%v", tc.value, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestNestedDefaultsMultiLevelAndTopLevelTypes(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#A: {
+	flag:  *false | bool @gemara(default=false)
+	count: *42 | int     @gemara(default=42)
+	mode:  *"auto" | string @gemara(default="auto")
+	level1: {
+		siblingReq: string
+		level2: {
+			req:  string
+			leaf: *false | bool @gemara(default=false)
+		}
+	}
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaA := loaded.Components.Schemas["A"].Value
+
+	if got := schemaA.Properties["flag"].Value.Default; got != false {
+		t.Errorf("A.flag.Default = %#v, want false", got)
+	}
+	if got := schemaA.Properties["count"].Value.Default; got != float64(42) {
+		t.Errorf("A.count.Default = %#v, want 42", got)
+	}
+	if got := schemaA.Properties["mode"].Value.Default; got != "auto" {
+		t.Errorf("A.mode.Default = %#v, want auto", got)
+	}
+	level2 := schemaA.Properties["level1"].Value.Properties["level2"].Value
+	if got := level2.Properties["leaf"].Value.Default; got != false {
+		t.Errorf("A.level1.level2.leaf.Default = %#v, want false", got)
+	}
+	if slicesContainString(level2.Required, "leaf") {
+		t.Errorf("level2.Required still contains leaf: %v", level2.Required)
+	}
+	if !slicesContainString(level2.Required, "req") {
+		t.Errorf("level2.Required lost unrelated required field req: %v", level2.Required)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		value map[string]any
+		valid bool
+	}{
+		{
+			"all defaulted omitted",
+			map[string]any{"level1": map[string]any{"siblingReq": "s", "level2": map[string]any{"req": "r"}}},
+			true,
+		},
+		{
+			"missing outer siblingReq",
+			map[string]any{"level1": map[string]any{"level2": map[string]any{"req": "r"}}},
+			false,
+		},
+		{
+			"missing inner req",
+			map[string]any{"level1": map[string]any{"siblingReq": "s", "level2": map[string]any{}}},
+			false,
+		},
+		{
+			"missing level2",
+			map[string]any{"level1": map[string]any{"siblingReq": "s"}},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := schemaA.VisitJSON(tc.value)
+			if (err == nil) != tc.valid {
+				t.Errorf("VisitJSON(%v) err = %v, want valid=%v", tc.value, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestNestedDefaultsLiteralPropertyNamesAndRepeatedUse(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#A: {
+	"feature.flags": *false | bool @gemara(default=false)
+	"a-b.c":         *"x" | string @gemara(default="x")
+	feature: {
+		flags: *true | bool @gemara(default=true)
+	}
+	first: {
+		mode: *"fast" | string @gemara(default="fast")
+	}
+	second: {
+		mode: *"safe" | string @gemara(default="safe")
+	}
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaA := loaded.Components.Schemas["A"].Value
+
+	if got := schemaA.Properties["feature.flags"].Value.Default; got != false {
+		t.Errorf(`A["feature.flags"].Default = %#v, want false`, got)
+	}
+	if got := schemaA.Properties["a-b.c"].Value.Default; got != "x" {
+		t.Errorf(`A["a-b.c"].Default = %#v, want "x"`, got)
+	}
+	if got := schemaA.Properties["feature"].Value.Properties["flags"].Value.Default; got != true {
+		t.Errorf("A.feature.flags.Default = %#v, want true", got)
+	}
+	if got := schemaA.Properties["first"].Value.Properties["mode"].Value.Default; got != "fast" {
+		t.Errorf("A.first.mode.Default = %#v, want fast", got)
+	}
+	if got := schemaA.Properties["second"].Value.Properties["mode"].Value.Default; got != "safe" {
+		t.Errorf("A.second.mode.Default = %#v, want safe", got)
+	}
+	if err := schemaA.VisitJSON(map[string]any{
+		"feature": map[string]any{},
+		"first":   map[string]any{},
+		"second":  map[string]any{},
+	}); err != nil {
+		t.Errorf("VisitJSON with all defaulted properties omitted failed: %v", err)
+	}
+}
+
+func TestNestedInvalidDefaultDirectives(t *testing.T) {
+	tests := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{
+			name: "mismatched nested default",
+			src: `@gemara(status="stable")
+package p
+#A: { nested: { enabled: *false | bool @gemara(default=true) } }
+`,
+			wantSub: "#A.nested.enabled",
+		},
+		{
+			name: "missing CUE default",
+			src: `@gemara(status="stable")
+package p
+#A: { nested: { enabled: bool @gemara(default=false) } }
+`,
+			wantSub: "#A.nested.enabled",
+		},
+		{
+			name: "malformed directive argument",
+			src: `@gemara(status="stable")
+package p
+#A: { nested: { enabled: *false | bool @gemara(bogus=1) } }
+`,
+			wantSub: "#A.nested.enabled",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := convertSource(t, tt.src)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if !strings.Contains(err.Error(), tt.wantSub) {
+				t.Errorf("error %q does not identify %q", err.Error(), tt.wantSub)
+			}
+		})
+	}
+}
+
+func TestNestedDefaultsSharedReferences(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#Flag: bool
+#Shared: {
+	enabled: bool
+	other:   string
+}
+#A: {
+	f: *false | #Flag @gemara(default=false)
+	x: #Shared & {
+		enabled: *false | bool @gemara(default=false)
+	}
+}
+#B: {
+	f: #Flag
+	y: #Shared
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaA := loaded.Components.Schemas["A"].Value
+	schemaB := loaded.Components.Schemas["B"].Value
+
+	if err := schemaA.VisitJSON(map[string]any{"x": map[string]any{"other": "ok"}}); err != nil {
+		t.Errorf("A rejected omitted defaulted fields: %v", err)
+	}
+	if err := schemaA.VisitJSON(map[string]any{"x": map[string]any{}}); err == nil {
+		t.Error("A accepted missing required field x.other")
+	}
+	if err := schemaB.VisitJSON(map[string]any{"y": map[string]any{"other": "ok"}}); err == nil {
+		t.Error("B accepted missing required field f and y.enabled (shared component was mutated)")
+	}
+	if err := schemaB.VisitJSON(map[string]any{"f": true, "y": map[string]any{"other": "ok"}}); err == nil {
+		t.Error("B accepted missing required field y.enabled (shared #Shared was mutated)")
+	}
+	if err := schemaB.VisitJSON(map[string]any{"f": true, "y": map[string]any{"enabled": true, "other": "ok"}}); err != nil {
+		t.Errorf("B rejected valid complete object: %v", err)
+	}
+}
+
+func TestNestedDefaultsListAndDictionaryInlineObjects(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#A: {
+	items: [...{
+		enabled: *false | bool @gemara(default=false)
+		name:    string
+	}]
+	entries: {[string]: {
+		enabled: *false | bool @gemara(default=false)
+		name:    string
+	}}
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaA := loaded.Components.Schemas["A"].Value
+
+	for _, tc := range []struct {
+		name  string
+		value map[string]any
+		valid bool
+	}{
+		{
+			"empty list and defaulted dict entry",
+			map[string]any{"items": []any{}, "entries": map[string]any{"k": map[string]any{"name": "a"}}},
+			true,
+		},
+		{
+			"defaulted list item",
+			map[string]any{"items": []any{map[string]any{"name": "a"}}, "entries": map[string]any{}},
+			true,
+		},
+		{
+			"list item missing required name",
+			map[string]any{"items": []any{map[string]any{}}, "entries": map[string]any{}},
+			false,
+		},
+		{
+			"list item invalid enabled type",
+			map[string]any{"items": []any{map[string]any{"name": "a", "enabled": "bad"}}, "entries": map[string]any{}},
+			false,
+		},
+		{
+			"dict entry missing required name",
+			map[string]any{"items": []any{}, "entries": map[string]any{"k": map[string]any{}}},
+			false,
+		},
+		{
+			"dict entry invalid enabled type",
+			map[string]any{"items": []any{}, "entries": map[string]any{"k": map[string]any{"name": "a", "enabled": "bad"}}},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := schemaA.VisitJSON(tc.value)
+			if (err == nil) != tc.valid {
+				t.Errorf("VisitJSON(%v) err = %v, want valid=%v", tc.value, err, tc.valid)
+			}
+		})
+	}
+}
+
+func TestNestedDeprecationAndSharedRefIsolation(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#Shared: {
+	f?: string
+}
+#A: {
+	nested: {
+		// Existing doc
+		old?: string @deprecated("use new instead")
+	}
+	x: #Shared & {
+		f?: string @deprecated("use g")
+	}
+}
+#B: {
+	y: #Shared
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	oldProp := loaded.Components.Schemas["A"].Value.Properties["nested"].Value.Properties["old"].Value
+	if !oldProp.Deprecated {
+		t.Error("A.nested.old.Deprecated = false, want true")
+	}
+	wantDesc := "Existing doc\n\nDeprecated: use new instead"
+	if oldProp.Description != wantDesc {
+		t.Errorf("A.nested.old.Description = %q, want %q", oldProp.Description, wantDesc)
+	}
+	if strings.Count(oldProp.Description, "Deprecated:") != 1 {
+		t.Errorf("A.nested.old.Description duplicated deprecation: %q", oldProp.Description)
+	}
+	if loaded.Components.Schemas["Shared"].Value.Properties["f"].Value.Deprecated {
+		t.Error("Shared.f was mutated to Deprecated = true")
+	}
+}
+
+func TestNestedDefaultsRecursiveAndSiblings(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#Sub: {
+	tag:   string
+	flag?: bool
+}
+#Node: {
+	name:    string
+	enabled: *false | bool @gemara(default=false)
+	next?: #Node & {
+		enabled: *false | bool @gemara(default=false)
+	}
+	children?: [...#Node]
+	left?: #Sub & {
+		flag: *true | bool @gemara(default=true)
+	}
+	right?: #Sub & {
+		flag: *false | bool @gemara(default=false)
+	}
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	node := loaded.Components.Schemas["Node"].Value
+	if err := node.VisitJSON(map[string]any{"name": "root", "left": map[string]any{"tag": "a"}, "right": map[string]any{"tag": "b"}}); err != nil {
+		t.Errorf("Node rejected omitted defaulted fields on left/right: %v", err)
+	}
+	if err := node.VisitJSON(map[string]any{"name": "root", "left": map[string]any{}}); err == nil {
+		t.Error("Node accepted missing required tag on left")
+	}
+}
+
+func TestNestedDefaultDoesNotBlockHelperRuleOnParent(t *testing.T) {
+	const src = `@gemara(status="stable")
+package p
+
+#T: {id: string}
+#B: {
+	k: string
+	f?: #T
+	nested: {
+		enabled: *false | bool @gemara(default=false)
+	}
+}
+#_BStrict: {@go(-)} & #B & {
+	k: string
+	if k != "x" {f: #T}
+}
+#Doc: {
+	b: #_BStrict
+}
+`
+	doc, err := convertSource(t, src)
+	if err != nil {
+		t.Fatalf("convertSource failed: %v", err)
+	}
+	loaded := reloaded(t, doc)
+	schemaB := loaded.Components.Schemas["B"].Value
+	if err := schemaB.VisitJSON(map[string]any{"k": "y", "nested": map[string]any{}}); err == nil {
+		t.Error("expected helper rule on #B to reject k=y without f")
+	}
+	if err := schemaB.VisitJSON(map[string]any{"k": "y", "f": map[string]any{"id": "1"}, "nested": map[string]any{}}); err != nil {
+		t.Errorf("expected #B with nested default omitted to validate: %v", err)
 	}
 }
